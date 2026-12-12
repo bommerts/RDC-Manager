@@ -30,6 +30,7 @@
 #define C_DANGER        RGB(244, 135, 113)
 #define C_DANGER_HOT    RGB(90, 29, 29)
 #define C_WARN          RGB(229, 192, 123)
+#define DASH            L"-"          /* shown in empty cells, drawn dimmed */
 
 typedef struct Theme {
     int    dpi;
@@ -94,7 +95,7 @@ BOOL Main_PreTranslate(MSG *msg);
 HWND Main_Window(void);
 
 /* demo mode */
-void Demo_Setup(void);
+BOOL Demo_Setup(void);
 void Demo_Teardown(void);
 
 #endif /* RDCM_UI_H */

@@ -5,8 +5,6 @@
  */
 #include "ui.h"
 
-#define DEMO_REG_BASE L"Software\\RDC Manager Demo"
-
 typedef struct DemoHost {
     const wchar_t *name;
     const wchar_t *user;        /* username hint, or NULL */
@@ -59,7 +57,7 @@ static const wchar_t kDefaultRdp[] =
     L"gatewayusagemethod:i:4\r\n"
     L"gatewayprofileusagemethod:i:0\r\n";
 
-static wchar_t s_dir[PATH_CCH];
+static wchar_t s_dir[PATH_CCH], s_regBase[120];
 
 static void set_sz(HKEY root, const wchar_t *key, const wchar_t *name, const wchar_t *value)
 {
@@ -89,15 +87,17 @@ static void make_file(const wchar_t *path, LONG megabytes)
     CloseHandle(h);
 }
 
-static void remove_sandbox(void)
+void Demo_Teardown(void)
 {
     wchar_t from[PATH_CCH + 2];
     SHFILEOPSTRUCTW op;
 
-    RegDeleteTreeW(HKEY_CURRENT_USER, DEMO_REG_BASE);
-    RegDeleteKeyW(HKEY_CURRENT_USER, DEMO_REG_BASE);
+    if (s_regBase[0]) {
+        RegDeleteTreeW(HKEY_CURRENT_USER, s_regBase);
+        s_regBase[0] = 0;
+    }
 
-    if (!s_dir[0] || GetFileAttributesW(s_dir) == INVALID_FILE_ATTRIBUTES) return;
+    if (!s_dir[0]) return;
     ZeroMemory(from, sizeof(from));
     StringCchCopyW(from, PATH_CCH, s_dir);
     ZeroMemory(&op, sizeof(op));
@@ -105,22 +105,45 @@ static void remove_sandbox(void)
     op.pFrom = from;
     op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
     SHFileOperationW(&op);
+    s_dir[0] = 0;
 }
 
-void Demo_Setup(void)
+BOOL Demo_Setup(void)
 {
-    wchar_t tmp[PATH_CCH], key[600], path[PATH_CCH], mru[16];
+    wchar_t tmp[PATH_CCH], key[600], path[PATH_CCH], mru[16], guid[40], leaf[80];
+    GUID id;
+    HKEY base;
+    DWORD len, disposition;
     BYTE cert[20];
     size_t i;
     int next = 0, b;
 
-    GetTempPathW(ARRAY_LEN(tmp), tmp);
-    GetLongPathNameW(tmp, tmp, ARRAY_LEN(tmp));         /* C:\Users\LONGNA~1 -> the full name */
-    path_join(s_dir, ARRAY_LEN(s_dir), tmp, L"RDC Manager Demo");
-    remove_sandbox();
-    Env_InitSandbox(DEMO_REG_BASE, s_dir);
-    dir_ensure(s_dir);
-    dir_ensure(g_env.cacheDir);
+    /* Only remove objects we created. Two demo windows may run at once. */
+    if (s_dir[0] || s_regBase[0]) return FALSE;
+    len = GetTempPathW(ARRAY_LEN(tmp), tmp);
+    if (!len || len >= ARRAY_LEN(tmp) || PathIsRelativeW(tmp) ||
+        FAILED(CoCreateGuid(&id)) || !StringFromGUID2(&id, guid, ARRAY_LEN(guid))) return FALSE;
+    StringCchPrintfW(leaf, ARRAY_LEN(leaf), L"RDC Manager Demo %s", guid);
+    if (!path_join(path, ARRAY_LEN(path), tmp, leaf) || wcslen(path) >= MAX_PATH ||
+        !CreateDirectoryW(path, NULL)) return FALSE;
+    StringCchCopyW(s_dir, ARRAY_LEN(s_dir), path);
+    StringCchPrintfW(key, ARRAY_LEN(key), L"Software\\%s", leaf);
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL, 0, KEY_WRITE, NULL, &base, &disposition)
+        != ERROR_SUCCESS) {
+        Demo_Teardown();
+        return FALSE;
+    }
+    RegCloseKey(base);
+    if (disposition != REG_CREATED_NEW_KEY) {
+        Demo_Teardown();
+        return FALSE;
+    }
+    StringCchCopyW(s_regBase, ARRAY_LEN(s_regBase), key);
+    Env_InitSandbox(s_regBase, s_dir);
+    if (!dir_ensure(g_env.cacheDir)) {
+        Demo_Teardown();
+        return FALSE;
+    }
 
     for (i = 0; i < ARRAY_LEN(kHosts); i++) {
         const DemoHost *h = &kHosts[i];
@@ -143,7 +166,11 @@ void Demo_Setup(void)
         if (h->cred) set_sz(HKEY_CURRENT_USER, g_env.credKey, h->name, h->cred);
     }
 
-    text_write_utf16(g_env.rdpPath, kDefaultRdp, ARRAY_LEN(kDefaultRdp) - 1);
+    set_sz(HKEY_CURRENT_USER, g_env.regRoot, L"Demo", L"Sample data");
+    if (!text_write_utf16(g_env.rdpPath, kDefaultRdp, ARRAY_LEN(kDefaultRdp) - 1)) {
+        Demo_Teardown();
+        return FALSE;
+    }
     path_join(path, ARRAY_LEN(path), g_env.cacheDir, L"Cache0000.bin");
     make_file(path, 48);
     path_join(path, ARRAY_LEN(path), g_env.cacheDir, L"Cache0001.bin");
@@ -151,9 +178,5 @@ void Demo_Setup(void)
     path_join(path, ARRAY_LEN(path), g_env.cacheDir, L"bcache24.bmc");
     make_file(path, 0);
     file_write_atomic(g_env.jumpAuto, kDefaultRdp, (DWORD)sizeof(kDefaultRdp));
-}
-
-void Demo_Teardown(void)
-{
-    remove_sandbox();
+    return TRUE;
 }

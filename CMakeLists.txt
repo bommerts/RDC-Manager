@@ -62,7 +62,7 @@ target_link_libraries(RDCManager PRIVATE rdcm_core comctl32 uxtheme dwmapi gdi32
 target_link_options(RDCManager PRIVATE ${RDCM_LINK_OPTIONS} /DEPENDENTLOADFLAG:0x800)
 
 # ---- tests
-add_executable(rdcm_tests tests/tests.c)
+add_executable(rdcm_tests tests/tests.c src/demo.c)
 target_link_libraries(rdcm_tests PRIVATE rdcm_core)
 target_link_options(rdcm_tests PRIVATE ${RDCM_LINK_OPTIONS})
 

@@ -4,7 +4,7 @@
  * Everything runs against a throwaway registry key and temp folder, never the
  * real Remote Desktop data.
  */
-#include "../src/rdcm.h"
+#include "../src/ui.h"
 #include <stdio.h>
 
 static int g_checks, g_failed;
@@ -226,6 +226,13 @@ static void test_mru(void)
     CHECK(Mru_Write(NULL, 0));
     CHECK(Mru_Read(m) == 0);
     CHECK(value_exists(L"Default", L"SomethingElse"));
+
+    /* A dropdown edit must not silently discard an entry we could not read. */
+    set_sz(L"Default", L"MRU0", L"keep");
+    set_dword(L"Default", L"MRU1", 42);
+    CHECK(!Host_AddToMru(L"new"));
+    CHECK(Mru_Read(m) == 1 && str_ieq(m[0], L"keep"));
+    CHECK(value_exists(L"Default", L"MRU1"));
 }
 
 static void test_host_ops(void)
@@ -257,14 +264,23 @@ static void test_host_ops(void)
     CHECK(Host_DeleteCred(L"alpha"));
     CHECK(!Host_DeleteCred(L"alpha"));
 
-    Host_RemoveAll(L"beta");
-    Host_RemoveAll(L"delta");
+    CHECK(Host_RemoveAll(L"beta"));
+    CHECK(Host_RemoveAll(L"delta"));
     Model_Load(&l);
     CHECK(Model_Find(&l, L"beta") == NULL);
     CHECK(Model_Find(&l, L"delta") == NULL);
     h = Model_Find(&l, L"alpha");
     CHECK(h && h->mru == 0 && !h->hasUser && !h->hasCert && !h->hasCred);
     CHECK(Model_Find(&l, L"orphan") != NULL);
+    Model_Free(&l);
+
+    reset();
+    seed();
+    set_dword(L"Default", L"MRU1", 42);
+    CHECK(!Host_RemoveAll(L"alpha"));
+    Model_Load(&l);
+    h = Model_Find(&l, L"alpha");
+    CHECK(h && h->hasUser && h->hasCert && h->hasCred);
     Model_Free(&l);
 }
 
@@ -276,7 +292,7 @@ static wchar_t *read_text(const wchar_t *path)
     if (!file_read_all(path, &data, &size)) return xwcsdup(L"");
     t = text_decode(data, size, NULL);
     free(data);
-    return t;
+    return t ? t : xwcsdup(L"");
 }
 
 static void write_text(const wchar_t *path, const wchar_t *text)
@@ -385,6 +401,94 @@ static void test_regfile(void)
     CHECK(!RegFile_Import(L"Z:\\does\\not\\exist.reg", TRUE, NULL, NULL, err, ARRAY_LEN(err)));
 }
 
+static void test_damaged_registry_files(void)
+{
+    static const wchar_t prefix[] =
+        L"Windows Registry Editor Version 5.00\r\n\r\n"
+        L"[HKEY_CURRENT_USER\\" TSC_CANON L"\\Servers\\new]\r\n";
+    static const wchar_t *const bad[] = {
+        L"\"Name\"=\"ok\"garbage", L"\"Data\"=hex:ab,\\\r\n", L"\"Data\"=hex:ab,",
+        L"[HKEY_CURRENT_USER\\" TSC_CANON L"]garbage",
+        L"[HKEY_CURRENT_USER\\" TSC_CANON L"\\Servers\\\\bad]"
+    };
+    wchar_t file[PATH_CCH], err[256];
+    WStr s = { 0 };
+    size_t i;
+
+    wprintf(L"regfile: damaged data must not replace history\n");
+    reset();
+    path_join(file, ARRAY_LEN(file), g_dirBase, L"damaged.reg");
+    for (i = 0; i < ARRAY_LEN(bad) + 2; i++) {
+        set_sz(L"Servers\\keep", L"UsernameHint", L"me");
+        ws_clear(&s);
+        ws_append(&s, prefix);
+        if (i < ARRAY_LEN(bad)) {
+            ws_append(&s, bad[i]);
+        } else if (i == ARRAY_LEN(bad)) {
+            ws_putc(&s, 0);
+            ws_append(&s, L"broken line");
+        } else {
+            ws_append(&s, L"[HKEY_CURRENT_USER\\" TSC_CANON L"\\Servers\\");
+            while (s.len < 1100) ws_putc(&s, L'x');
+            ws_putc(&s, L']');
+        }
+        CHECK(text_write_utf16(file, s.p, s.len));
+        CHECK(!RegFile_Import(file, TRUE, NULL, NULL, err, ARRAY_LEN(err)));
+        CHECK(err[0] && key_exists(L"Servers\\keep") && !key_exists(L"Servers\\new"));
+        reset();
+    }
+    ws_free(&s);
+
+    /* A registry name with a line break can't be represented safely in .reg. */
+    set_sz(L"Default", L"bad\nname", L"text");
+    CHECK(!RegFile_Export(file));
+    CHECK(!file_exists(file));
+}
+
+static void test_registry_depth(void)
+{
+    wchar_t file[PATH_CCH], err[256], value[32];
+    int pass, i;
+    wprintf(L"regfile: restore 32 levels, reject partial exports at 33\n");
+    reset();
+    path_join(file, ARRAY_LEN(file), g_dirBase, L"deep.reg");
+    for (pass = 0; pass < 2; pass++) {
+        HKEY parent = NULL;
+        LSTATUS status = Reg_OpenSub(L"Servers", KEY_READ | KEY_WRITE, !pass, &parent);
+        CHECK(status == ERROR_SUCCESS);
+        if (status != ERROR_SUCCESS) return;
+        /* Windows limits the number of components in a single RegOpenKeyEx call. */
+        for (i = 1; i < 32; i++) {
+            HKEY child;
+            if (pass)
+                status = RegOpenKeyExW(parent, L"sub", 0, KEY_READ | KEY_WRITE, &child);
+            else
+                status = RegCreateKeyExW(parent, L"sub", 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &child, NULL);
+            RegCloseKey(parent);
+            CHECK(status == ERROR_SUCCESS);
+            if (status != ERROR_SUCCESS) return;
+            parent = child;
+        }
+        if (!pass) {
+            CHECK(RegSetValueExW(parent, L"Name", 0, REG_SZ, (const BYTE *)L"text", sizeof(L"text")) == ERROR_SUCCESS);
+            RegCloseKey(parent);
+            CHECK(RegFile_Export(file));
+            CHECK(Reg_DeleteBranch(NULL, L"Servers") && !key_exists(L"Servers"));
+            CHECK(RegFile_Import(file, TRUE, NULL, NULL, err, ARRAY_LEN(err)));
+        } else {
+            HKEY extra;
+            CHECK(Reg_GetSz(parent, L"Name", value, ARRAY_LEN(value)) && wcscmp(value, L"text") == 0);
+            status = RegCreateKeyExW(parent, L"extra", 0, NULL, 0, KEY_READ, NULL, &extra, NULL);
+            CHECK(status == ERROR_SUCCESS);
+            if (status == ERROR_SUCCESS) RegCloseKey(extra);
+            RegCloseKey(parent);
+            CHECK(DeleteFileW(file));
+            CHECK(!RegFile_Export(file) && !file_exists(file));
+            CHECK(!Backup_BeforeRegChange());
+        }
+    }
+}
+
 static void test_backups(void)
 {
     BackupInfo *v = NULL;
@@ -456,6 +560,101 @@ static void test_backups(void)
     free(v);
 }
 
+static void test_restore_safety(void)
+{
+    BackupInfo *v = NULL;
+    wchar_t err[256], *text;
+    int n;
+
+    wprintf(L"backups: undo the first change on a new PC\n");
+    reset();
+    CHECK(Backup_BeforeRegChange());
+    CHECK(Host_AddToMru(L"first"));
+    CHECK(Host_SetUser(L"first", L"user"));
+    n = Backup_List(&v);
+    CHECK(n == 1 && Backup_Restore(&v[0], err, ARRAY_LEN(err)));
+    CHECK(!value_exists(L"Default", L"MRU0") && !key_exists(L"Servers\\first"));
+    free(v);
+
+    wprintf(L"backups: failed safety copy leaves the current file alone\n");
+    reset();
+    write_text(g_env.rdpPath, L"audiomode:i:2\r\n");
+    CHECK(Backup_BeforeRdpChange());
+    n = Backup_List(&v);
+    write_text(g_env.rdpPath, L"audiomode:i:1\r\n");
+    /* A file in place of the backup folder makes a new backup impossible. */
+    StringCchCopyW(g_env.backupDir, ARRAY_LEN(g_env.backupDir), g_env.rdpPath);
+    CHECK(n == 1 && !Backup_Restore(&v[0], err, ARRAY_LEN(err)) && err[0]);
+    text = read_text(g_env.rdpPath);
+    CHECK(wcscmp(text, L"audiomode:i:1\r\n") == 0);
+    free(text);
+    free(v);
+
+    reset();
+    seed();
+    CHECK(Backup_BeforeRegChange());
+    n = Backup_List(&v);
+    CHECK(Host_SetUser(L"added", L"user"));
+    g_env.backupDir[0] = 0;
+    CHECK(n == 1 && !Backup_Restore(&v[0], err, ARRAY_LEN(err)) && err[0]);
+    CHECK(key_exists(L"Servers\\added"));
+    free(v);
+    CHECK(Backup_List(&v) == 0 && !v);
+
+    reset();
+    write_text(g_env.rdpPath, L"audiomode:i:2\r\n");
+    CHECK(Backup_BeforeRdpChange());
+    n = Backup_List(&v);
+    CHECK(DeleteFileW(g_env.rdpPath));
+    CHECK(n == 1 && Backup_Restore(&v[0], err, ARRAY_LEN(err)));
+    text = read_text(g_env.rdpPath);
+    CHECK(wcscmp(text, L"audiomode:i:2\r\n") == 0);
+    free(text);
+    CHECK(n == 1 && file_write_atomic(v[0].path, "\xff\xfeX", 3));
+    CHECK(n == 1 && !Backup_Restore(&v[0], err, ARRAY_LEN(err)));
+    free(v);
+    text = read_text(g_env.rdpPath);
+    CHECK(wcscmp(text, L"audiomode:i:2\r\n") == 0);
+    free(text);
+}
+
+static void test_retention(void)
+{
+    BackupInfo *v = NULL;
+    wchar_t err[256], file[PATH_CCH], source[PATH_CCH] = L"";
+    int n, i, automatic = 0, before = 0, manual = 0;
+
+    wprintf(L"backups: keep manual files and the selected recovery copy\n");
+    reset();
+    write_text(g_env.rdpPath, L"audiomode:i:2\r\n");
+    CHECK(Backup_Create(L"manual", FALSE, TRUE));
+    path_join(file, ARRAY_LEN(file), g_env.backupDir, L"20250101-000000-auto-personal.rdp");
+    write_text(file, L"test:s:personal\r\n");
+    for (i = 0; i < 101; i++) {
+        CHECK(Backup_BeforeRdpChange());
+        CHECK(Backup_Create(L"prerestore", FALSE, TRUE));
+    }
+    n = Backup_List(&v);
+    CHECK(n == 202);
+    for (i = n - 1; i >= 0; i--) {
+        if (str_ieq(v[i].kind, L"prerestore")) {
+            StringCchCopyW(source, ARRAY_LEN(source), v[i].path);
+            CHECK(Backup_Restore(&v[i], err, ARRAY_LEN(err)));
+            break;
+        }
+    }
+    free(v);
+    CHECK(file_exists(source) && file_exists(file));
+    n = Backup_List(&v);
+    for (i = 0; i < n; i++) {
+        if (str_ieq(v[i].kind, L"auto")) automatic++;
+        if (str_ieq(v[i].kind, L"prerestore")) before++;
+        if (str_ieq(v[i].kind, L"manual")) manual++;
+    }
+    CHECK(automatic == 100 && before == 100 && manual == 2);
+    free(v);
+}
+
 static void test_rdpfile(void)
 {
     RdpFile f = { 0 };
@@ -519,9 +718,66 @@ static void test_rdpfile(void)
     CHECK(Rdp_Describe(L"made up")[0] == 0);
 }
 
+static void test_rdp_safety(void)
+{
+    static const wchar_t broken[] = L"audiomode:i:0\r\n\0username:s:alex\r\n";
+    RdpFile f = { 0 };
+    wchar_t *text;
+    HANDLE held;
+
+    wprintf(L"rdpfile: preserve other edits, malformed files and spaces\n");
+    reset();
+    write_text(g_env.rdpPath, L"custom:s:leave this  \r\naudiomode:i:1\r\n");
+    CHECK(Rdp_Load(&f));
+    CHECK(f.n == 2 && wcscmp(f.v[0].value, L"leave this  ") == 0);
+    Rdp_Set(&f, L"audiomode", L'i', L"0");
+    write_text(g_env.rdpPath, L"custom:s:changed now \r\naudiomode:i:1\r\n");
+    CHECK(!Rdp_Save(&f));
+    text = read_text(g_env.rdpPath);
+    CHECK(wcsstr(text, L"changed now") != NULL);
+    free(text);
+
+    CHECK(text_write_utf16(g_env.rdpPath, broken, ARRAY_LEN(broken) - 1));
+    CHECK(!Rdp_Load(&f));
+    Rdp_Set(&f, L"audiomode", L'i', L"0");
+    CHECK(!Rdp_Save(&f));
+    CHECK(file_write_atomic(g_env.rdpPath, "\xFF\xFEZ", 3));
+    CHECK(!Rdp_Load(&f));
+    CHECK(f.exists && f.readError);
+
+    write_text(g_env.rdpPath, L"custom:s:a\r\nCUSTOM:s:b\r\n");
+    CHECK(Rdp_Load(&f) && !f.readError && Rdp_IsCurrent(&f));
+    Rdp_Edit(&f, 1, L"c");
+    CHECK(Rdp_Save(&f) && Rdp_IsCurrent(&f));
+    text = read_text(g_env.rdpPath);
+    CHECK(wcscmp(text, L"custom:s:a\r\nCUSTOM:s:c\r\n") == 0);
+    free(text);
+    CHECK(DeleteFileW(g_env.rdpPath));
+    CHECK(!Rdp_Save(&f) && !file_exists(g_env.rdpPath));
+    CHECK(!Rdp_Load(&f) && !f.exists && !f.readError);
+    Rdp_Set(&f, L"new", L's', L"value");
+    write_text(g_env.rdpPath, L"from Notepad");
+    CHECK(!Rdp_Save(&f));
+    held = CreateFileW(g_env.rdpPath, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(held != INVALID_HANDLE_VALUE);
+    CHECK(!Rdp_Load(&f) && f.readError && !Backup_BeforeRdpChange());
+    if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+    CHECK(!Rdp_Save(&f));
+    text = read_text(g_env.rdpPath);
+    CHECK(wcscmp(text, L"from Notepad") == 0);
+    free(text);
+    CHECK(DeleteFileW(g_env.rdpPath));
+    CHECK(!Rdp_Load(&f) && !f.readError);
+    Rdp_Set(&f, L"new", L's', L"first");
+    CHECK(Rdp_Save(&f) && f.exists && Rdp_IsCurrent(&f));
+    Rdp_Set(&f, L"new", L's', L"second");
+    CHECK(Rdp_Save(&f) && Rdp_IsCurrent(&f));
+    Rdp_Free(&f);
+}
+
 static void test_cleanup(void)
 {
-    wchar_t p[PATH_CCH];
+    wchar_t p[PATH_CCH], unrelated[PATH_CCH];
     DirStat st;
     ULONGLONG bytes = 0;
     int deleted = 0, failed = 0;
@@ -537,10 +793,13 @@ static void test_cleanup(void)
     CHECK(Jump_Clear());
 
     dir_ensure(g_env.cacheDir);
+    path_join(unrelated, ARRAY_LEN(unrelated), g_env.cacheDir, L"Cache-notes.bin");
+    CHECK(file_write_atomic(unrelated, "keep", 4));
     path_join(p, ARRAY_LEN(p), g_env.cacheDir, L"Cache0000.bin");
     CHECK(file_write_atomic(p, "0123456789", 10));
     path_join(p, ARRAY_LEN(p), g_env.cacheDir, L"bcache24.bmc");
     CHECK(file_write_atomic(p, "abcde", 5));
+    CHECK(SetFileAttributesW(p, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN));
     Cache_Stat(&st);
     CHECK(st.files == 2 && st.bytes == 15);
 
@@ -549,15 +808,99 @@ static void test_cleanup(void)
     Cache_Clear(&deleted, &failed);
     CHECK(deleted == 1 && failed == 1);
     CloseHandle(held);
+    CHECK((GetFileAttributesW(p) & FILE_ATTRIBUTE_READONLY) != 0);
     Cache_Clear(&deleted, &failed);
     CHECK(deleted == 1 && failed == 0);
     Cache_Stat(&st);
     CHECK(st.files == 0);
+    CHECK(file_exists(unrelated));
+    StringCchCopyW(g_env.cacheDir, ARRAY_LEN(g_env.cacheDir), unrelated);
+    CHECK(!Cache_Stat(&st));
+    Cache_Clear(&deleted, &failed);
+    CHECK(!deleted && failed && file_exists(unrelated));
 
     CHECK(file_write_atomic(g_env.jumpAuto, "jump", 4));
     CHECK(Jump_Stat(&bytes) && bytes == 4);
     CHECK(Jump_Clear());
     CHECK(!Jump_Stat(&bytes));
+}
+
+static void test_atomic_writes(void)
+{
+    wchar_t reserved[PATH_CCH + 48], *text;
+    HANDLE held;
+    DWORD attrs = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY;
+
+    wprintf(L"files: collisions, attributes and failed replacements\n");
+    reset();
+    StringCchPrintfW(reserved, ARRAY_LEN(reserved), L"%s.rdcm-%lu-0.tmp", g_env.rdpPath, GetCurrentProcessId());
+    write_text(reserved, L"keep");
+    write_text(g_env.rdpPath, L"one");
+    CHECK(!file_write_new(g_env.rdpPath, "bad", 3));
+    text = read_text(g_env.rdpPath);
+    CHECK(wcscmp(text, L"one") == 0);
+    free(text);
+    CHECK(SetFileAttributesW(g_env.rdpPath, attrs));
+    held = CreateFileW(g_env.rdpPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(held != INVALID_HANDLE_VALUE);
+    CHECK(!text_write_utf16(g_env.rdpPath, L"two", 3));
+    if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+    CHECK(file_exists(g_env.rdpPath) && (GetFileAttributesW(g_env.rdpPath) & attrs) == attrs);
+    text = read_text(g_env.rdpPath);
+    CHECK(wcscmp(text, L"one") == 0);
+    free(text);
+    CHECK(text_write_utf16(g_env.rdpPath, L"two", 3));
+    CHECK((GetFileAttributesW(g_env.rdpPath) & attrs) == attrs);
+    text = read_text(g_env.rdpPath);
+    CHECK(wcscmp(text, L"two") == 0);
+    free(text);
+    text = read_text(reserved);
+    CHECK(wcscmp(text, L"keep") == 0);
+    free(text);
+    SetFileAttributesW(g_env.rdpPath, FILE_ATTRIBUTE_NORMAL);
+
+    held = CreateFileW(g_env.rdpPath, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(held != INVALID_HANDLE_VALUE);
+    if (held != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size;
+        RdpFile f = { 0 };
+        size.QuadPart = FILE_LIMIT + 1;
+        CHECK(SetFilePointerEx(held, size, NULL, FILE_BEGIN) && SetEndOfFile(held));
+        CloseHandle(held);
+        CHECK(!Rdp_Load(&f) && f.readError && f.exists);
+        CHECK(!Backup_BeforeRdpChange() && !Rdp_Save(&f));
+        Rdp_Free(&f);
+    }
+}
+
+static void test_demo(void)
+{
+    HostList hosts = { 0 };
+    wchar_t first[PATH_CCH];
+    BOOL ok;
+
+    wprintf(L"demo: separate sample data and cleanup on exit\n");
+    reset();
+    ok = Demo_Setup();
+    CHECK(ok);
+    if (!ok) return;
+    CHECK(g_env.sandbox && !str_ieq(g_env.regRoot, TSC_CANON));
+    CHECK(file_exists(g_env.rdpPath) && key_exists(L"Servers\\fileserver01"));
+    Model_Load(&hosts);
+    CHECK(hosts.n == 8);
+    Model_Free(&hosts);
+    StringCchCopyW(first, ARRAY_LEN(first), g_env.rdpPath);
+    CHECK(!Demo_Setup() && file_exists(first));
+    CHECK(File_Recycle(g_env.rdpPath) && !file_exists(first));
+    Demo_Teardown();
+    CHECK(!key_exists(NULL) && GetFileAttributesW(g_env.cacheDir) == INVALID_FILE_ATTRIBUTES);
+    ok = Demo_Setup();
+    CHECK(ok);
+    if (ok) {
+        CHECK(!str_ieq(first, g_env.rdpPath));
+        Demo_Teardown();
+        CHECK(!file_exists(g_env.rdpPath) && !key_exists(NULL));
+    }
 }
 
 static void test_util(void)
@@ -586,44 +929,59 @@ static void test_util(void)
     ws_free(&s);
 
     t = text_decode((const BYTE *)"\xFF\xFEh\0i\0", 6, &utf16);
-    CHECK(utf16 && wcscmp(t, L"hi") == 0);
+    CHECK(t && utf16 && wcscmp(t, L"hi") == 0);
     free(t);
     t = text_decode((const BYTE *)"\xEF\xBB\xBFok", 5, &utf16);
-    CHECK(!utf16 && wcscmp(t, L"ok") == 0);
+    CHECK(t && !utf16 && wcscmp(t, L"ok") == 0);
     free(t);
     t = text_decode((const BYTE *)"", 0, &utf16);
-    CHECK(t[0] == 0);
+    CHECK(t && t[0] == 0);
     free(t);
 
     path_join(buf, ARRAY_LEN(buf), L"C:\\a", L"b");
     CHECK(wcscmp(buf, L"C:\\a\\b") == 0);
     path_join(buf, ARRAY_LEN(buf), L"C:\\a\\", L"b");
     CHECK(wcscmp(buf, L"C:\\a\\b") == 0);
+    path_join(buf, ARRAY_LEN(buf), L"", L"*");
+    CHECK(!buf[0]);
+    path_join(buf, 5, L"C:\\a", L"file");
+    CHECK(!buf[0]);
 }
 
 int wmain(void)
 {
-    wchar_t tmp[PATH_CCH], leaf[64];
+    wchar_t tmp[PATH_CCH], leaf[64], guid[40];
+    GUID id;
+    DWORD len = GetTempPathW(ARRAY_LEN(tmp), tmp);
 
-    StringCchPrintfW(g_regBase, ARRAY_LEN(g_regBase), L"Software\\RDC Manager Tests\\%u", GetCurrentProcessId());
-    GetTempPathW(ARRAY_LEN(tmp), tmp);
-    StringCchPrintfW(leaf, ARRAY_LEN(leaf), L"rdcm-tests-%u", GetCurrentProcessId());
-    path_join(g_dirBase, ARRAY_LEN(g_dirBase), tmp, leaf);
+    if (!len || len >= ARRAY_LEN(tmp) || PathIsRelativeW(tmp) ||
+        FAILED(CoCreateGuid(&id)) || !StringFromGUID2(&id, guid, ARRAY_LEN(guid))) return 1;
+    StringCchPrintfW(g_regBase, ARRAY_LEN(g_regBase), L"Software\\RDC Manager Tests %s", guid);
+    StringCchPrintfW(leaf, ARRAY_LEN(leaf), L"rdcm-tests-%s", guid);
+    if (!path_join(g_dirBase, ARRAY_LEN(g_dirBase), tmp, leaf) ||
+        !CreateDirectoryW(g_dirBase, NULL)) return 1;
 
     test_util();
     test_load();
     test_mru();
     test_host_ops();
     test_regfile();
+    test_damaged_registry_files();
+    test_registry_depth();
     test_backups();
+    test_restore_safety();
+    test_retention();
     test_rdpfile();
+    test_rdp_safety();
     test_cleanup();
+    test_atomic_writes();
+    test_demo();
 
     /* leave nothing behind */
     RegDeleteTreeW(HKEY_CURRENT_USER, g_regBase);
     RegDeleteKeyW(HKEY_CURRENT_USER, g_regBase);
-    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\RDC Manager Tests");
     delete_dir(g_dirBase);
+    CHECK(GetFileAttributesW(g_dirBase) == INVALID_FILE_ATTRIBUTES);
 
     wprintf(L"\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

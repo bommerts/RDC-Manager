@@ -117,13 +117,15 @@ void str_trim(wchar_t *s)
     s[len - start] = 0;
 }
 
-void path_join(wchar_t *out, size_t cch, const wchar_t *dir, const wchar_t *leaf)
+BOOL path_join(wchar_t *out, size_t cch, const wchar_t *dir, const wchar_t *leaf)
 {
     size_t n = wcslen(dir);
-    if (n && (dir[n - 1] == L'\\' || dir[n - 1] == L'/'))
-        StringCchPrintfW(out, cch, L"%s%s", dir, leaf);
-    else
-        StringCchPrintfW(out, cch, L"%s\\%s", dir, leaf);
+    BOOL slash = n && (dir[n - 1] == L'\\' || dir[n - 1] == L'/');
+    if (!n || FAILED(StringCchPrintfW(out, cch, slash ? L"%s%s" : L"%s\\%s", dir, leaf))) {
+        if (cch) out[0] = 0;      /* never use a truncated path or the root of the drive */
+        return FALSE;
+    }
+    return TRUE;
 }
 
 /* ---------------------------------------------------------------- files */
@@ -132,6 +134,13 @@ BOOL file_exists(const wchar_t *path)
 {
     DWORD a = GetFileAttributesW(path);
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Access denied and an unavailable folder are not evidence of a missing file. */
+BOOL file_missing(const wchar_t *path)
+{
+    return path[0] && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES &&
+           GetLastError() == ERROR_FILE_NOT_FOUND;
 }
 
 BOOL file_size(const wchar_t *path, ULONGLONG *size)
@@ -145,8 +154,11 @@ BOOL file_size(const wchar_t *path, ULONGLONG *size)
 
 BOOL dir_ensure(const wchar_t *path)
 {
-    int r = SHCreateDirectoryExW(NULL, path, NULL);
-    return r == ERROR_SUCCESS || r == ERROR_ALREADY_EXISTS || r == ERROR_FILE_EXISTS;
+    DWORD attrs;
+    if (!path[0]) return FALSE;
+    SHCreateDirectoryExW(NULL, path, NULL);
+    attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 /* Reads a whole file (16 MB limit). The buffer gets two extra zero bytes. */
@@ -159,10 +171,10 @@ BOOL file_read_all(const wchar_t *path, BYTE **data, DWORD *size)
 
     *data = NULL;
     *size = 0;
-    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ,
                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
-    if (!GetFileSizeEx(h, &li) || li.QuadPart > 16 * 1024 * 1024) {
+    if (!GetFileSizeEx(h, &li) || li.QuadPart > FILE_LIMIT) {
         CloseHandle(h);
         return FALSE;
     }
@@ -187,41 +199,56 @@ BOOL file_read_all(const wchar_t *path, BYTE **data, DWORD *size)
  * never leaves a half-written file. Keeps the hidden/system/read-only
  * attributes of the file being replaced.
  */
+static BOOL write_atomic(const wchar_t *path, const void *data, DWORD size, BOOL replace)
+{
+    wchar_t tmp[PATH_CCH + 48];
+    HANDLE h;
+    DWORD written = 0, attrs = INVALID_FILE_ATTRIBUTES, error, i;
+    const DWORD keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY;
+    BOOL ok, cleared = FALSE;
+
+    if (!path[0] || size > FILE_LIMIT) return FALSE;
+    for (i = 0; ; i++) {
+        if (FAILED(StringCchPrintfW(tmp, ARRAY_LEN(tmp), L"%s.rdcm-%lu-%lu.tmp",
+                                    path, GetCurrentProcessId(), i))) return FALSE;
+        h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        if (GetLastError() != ERROR_FILE_EXISTS || i >= 99) return FALSE;
+    }
+    ok = WriteFile(h, data, size, &written, NULL) && written == size && FlushFileBuffers(h);
+    CloseHandle(h);
+    if (ok && replace) {
+        attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) ok = FALSE;
+            if (ok && (attrs & keep))
+                ok = SetFileAttributesW(tmp, attrs & (keep | FILE_ATTRIBUTE_ARCHIVE));
+            if (ok && (attrs & FILE_ATTRIBUTE_READONLY))
+                ok = cleared = SetFileAttributesW(path, attrs & ~FILE_ATTRIBUTE_READONLY);
+        }
+    }
+    if (ok && MoveFileExW(tmp, path, MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)))
+        return TRUE;
+    error = GetLastError();
+    if (cleared) SetFileAttributesW(path, attrs);
+    SetFileAttributesW(tmp, FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(tmp);
+    SetLastError(error);
+    return FALSE;
+}
+
 BOOL file_write_atomic(const wchar_t *path, const void *data, DWORD size)
 {
-    wchar_t tmp[PATH_CCH + 16];
-    HANDLE h;
-    DWORD written = 0, attrs;
-    const DWORD keep = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY;
-    BOOL ok;
+    return write_atomic(path, data, size, TRUE);
+}
 
-    if (FAILED(StringCchPrintfW(tmp, ARRAY_LEN(tmp), L"%s.rdcm-tmp", path))) return FALSE;
-    h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    ok = WriteFile(h, data, size, &written, NULL) && written == size;
-    if (ok) FlushFileBuffers(h);
-    CloseHandle(h);
-    if (!ok) {
-        DeleteFileW(tmp);
-        return FALSE;
-    }
-
-    attrs = GetFileAttributesW(path);
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & keep))
-        SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
-    if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & keep))
-            SetFileAttributesW(path, attrs & (keep | FILE_ATTRIBUTE_ARCHIVE));
-        DeleteFileW(tmp);
-        return FALSE;
-    }
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & keep))
-        SetFileAttributesW(path, attrs & (keep | FILE_ATTRIBUTE_ARCHIVE));
-    return TRUE;
+BOOL file_write_new(const wchar_t *path, const void *data, DWORD size)
+{
+    return write_atomic(path, data, size, FALSE);
 }
 
 /* Converts file bytes to text: UTF-16LE with a byte order mark, UTF-8, or the ANSI code page. */
-_Ret_notnull_ wchar_t *text_decode(const BYTE *data, DWORD size, BOOL *wasUtf16)
+_Ret_maybenull_ wchar_t *text_decode(const BYTE *data, DWORD size, BOOL *wasUtf16)
 {
     wchar_t *out;
     const BYTE *p = data;
@@ -232,24 +259,31 @@ _Ret_notnull_ wchar_t *text_decode(const BYTE *data, DWORD size, BOOL *wasUtf16)
     if (wasUtf16) *wasUtf16 = FALSE;
     if (size >= 2 && data[0] == 0xFF && data[1] == 0xFE) {
         DWORD count = (size - 2) / 2;
+        if (size % 2) return NULL;
         out = (wchar_t *)xalloc(((size_t)count + 1) * sizeof(wchar_t));
         memcpy(out, data + 2, (size_t)count * 2);
         out[count] = 0;
+        if (count && wmemchr(out, 0, count - 1)) {
+            free(out);
+            return NULL;
+        }
         if (wasUtf16) *wasUtf16 = TRUE;
         return out;
     }
+    if (size >= 2 && data[0] == 0xFE && data[1] == 0xFF) return NULL;
     if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
         p += 3;
         n -= 3;
     }
     if (n == 0) return xwcsdup(L"");
+    if (memchr(p, 0, n - 1)) return NULL;
     cch = MultiByteToWideChar(cp, flags, (LPCCH)p, (int)n, NULL, 0);
-    if (cch <= 0) {
+    if (cch <= 0 && p == data) {
         cp = CP_ACP;
         flags = 0;
         cch = MultiByteToWideChar(cp, flags, (LPCCH)p, (int)n, NULL, 0);
     }
-    if (cch <= 0) return xwcsdup(L"");
+    if (cch <= 0) return NULL;
     out = (wchar_t *)xalloc(((size_t)cch + 1) * sizeof(wchar_t));
     MultiByteToWideChar(cp, flags, (LPCCH)p, (int)n, out, cch);
     out[cch] = 0;
@@ -263,7 +297,7 @@ BOOL text_write_utf16(const wchar_t *path, const wchar_t *text, size_t cch)
     BYTE *buf;
     BOOL ok;
 
-    if (bytes > 0x7FFFFFFF) return FALSE;
+    if (bytes > FILE_LIMIT) return FALSE;
     buf = (BYTE *)xalloc(bytes);
     buf[0] = 0xFF;
     buf[1] = 0xFE;
@@ -315,7 +349,11 @@ BOOL clipboard_set(HWND owner, const wchar_t *text)
     }
     memcpy(p, text, bytes);
     GlobalUnlock(mem);
-    if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+    if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+        GlobalFree(mem);
+        CloseClipboard();
+        return FALSE;
+    }
     CloseClipboard();
     return TRUE;
 }

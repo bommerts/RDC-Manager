@@ -6,14 +6,14 @@ Windows gives you no way to edit the dropdown list in Remote Desktop Connection,
 
 ![RDC Manager showing a list of remembered computers](docs/screenshot.png)
 
-- One file, about 150 KB. Nothing to install and no runtime to download.
+- One file, about 160 KB. Nothing to install and no runtime to download.
 - Written in plain C against the Windows API. No frameworks.
 - Dark mode only.
-- Every change is backed up first and can be restored from inside the app.
+- Automatic backups for registry settings and the existing connection defaults file.
 
 ## Download
 
-Get `RDCManager.exe` from the [latest release](https://github.com/bommerts/RDC-Manager/releases/latest) and run it. It works on Windows 10 (version 1903 or later) and Windows 11, and does not need administrator rights.
+Get `RDCManager.exe` from the [latest release](https://github.com/bommerts/RDC-Manager/releases/latest) and run it. The x64 build works on Windows 10 (version 1903 or later) and Windows 11, and does not need administrator rights.
 
 The exe is not code-signed, so Windows SmartScreen may show a warning the first time. Choose **More info**, then **Run anyway**. Each release lists the file's SHA-256 so you can check your download.
 
@@ -39,14 +39,17 @@ Computers that are not in the dropdown have no handle, because Remote Desktop ke
 
 ## Backups and undo
 
-Before every change to the registry or to `Default.rdp`, RDC Manager saves the current state to the backup folder. The **Backups** page lists them and restores any of them. The newest 100 automatic backups are kept.
+RDC Manager backs up the registry or the existing `Default.rdp` before editing or resetting it. If a backup fails, you can cancel or explicitly continue without a backup. A restore always stops if the app can't save the current settings first.
 
-Registry backups are ordinary `.reg` files, so you can read them in Notepad, or restore one without this app by double-clicking it.
+On the **Backups** page, choose a registry backup to restore computer history or a `Default.rdp` backup to restore connection defaults. These are separate files. For each file type the app keeps up to 100 backups made before changes and another 100 made before restores. Manual backups stay until you delete them.
 
-Three things can't be backed up, and the app tells you before deleting them:
+Registry backups are ordinary `.reg` files. You can read them in Notepad. Double-clicking one merges it into the registry. Use **Restore** in the app to also remove history entries that were added after the backup.
 
-- **Saved passwords.** Windows does not allow programs to read them back out.
-- **The screen cache** and **the taskbar jump list.** Windows rebuilds these by itself.
+Three items can't be restored from Backups. The app warns you before deleting them.
+
+- **Saved passwords.** The app doesn't include them in registry backups.
+- **The screen cache.** Cleanup only removes numbered files such as `Cache0000.bin` and `bcache24.bmc`. Other files in the folder stay in place.
+- **The taskbar jump list.** Windows rebuilds it as you connect.
 
 ### Close Remote Desktop Connection first
 
@@ -58,7 +61,7 @@ Remote Desktop Connection keeps its own copy of the dropdown list while it is op
 RDCManager.exe --demo
 ```
 
-Demo mode runs the whole app against made-up sample data. It does not read or change your real Remote Desktop history, and it removes the sample data when you close it.
+Each demo window uses its own sample files and registry key. Demo mode leaves your Remote Desktop history and Registry Editor settings alone. Closing the window removes its sample data.
 
 ## Keyboard
 
@@ -97,7 +100,7 @@ The exe is written to `build\Release\RDCManager.exe`.
 | `src/ui_dark.c` | The dark buttons, lists and dialogs |
 | `src/ui_main.c` | The main window and its commands |
 | `src/demo.c` | Demo mode |
-| `tests/tests.c` | Tests for everything that isn't user interface |
+| `tests/tests.c` | Tests for the core code and demo data |
 
 The tests run against a throwaway registry key and a temp folder, never your real data.
 
@@ -109,8 +112,9 @@ The tests run against a throwaway registry key and a temp folder, never your rea
 
 **Safety.**
 
-- The `.reg` importer only writes below the `Terminal Server Client` key and ignores everything else in a file. It checks the whole file before changing anything.
-- Files are written to a temporary file and then swapped into place, so a failed write can't leave a half-written `Default.rdp`.
+- The `.reg` importer validates the file before replacing history. It only writes to the current user's `Terminal Server Client` key and its subkeys.
+- If another program changes `Default.rdp` while you edit it, the app checks for the change before saving. Files are written to a temporary file and then swapped into place.
+- Settings files and individual backups have a 16 MB limit. A registry export stops if a key is unreadable, a branch goes more than 32 levels deep, or the file would exceed that limit.
 - DLLs are loaded from `System32` only, so a DLL placed next to the exe (for example in your Downloads folder) is never loaded.
 - The build treats warnings as errors and passes Microsoft's static code analysis (`/analyze`) with no findings.
 

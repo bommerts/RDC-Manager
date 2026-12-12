@@ -409,7 +409,7 @@ done:
 /*
  * Draws one row of a list at a given place, which need not be where the list
  * keeps it (rows slide while they are being reordered).
- * A cell holding just an em dash means "nothing here" and is dimmed.
+ * Empty cells use a dimmed placeholder.
  */
 void Dark_DrawListRow(HWND list, HDC dc, int item, const RECT *at, UINT flags)
 {
@@ -448,7 +448,7 @@ void Dark_DrawListRow(HWND list, HDC dc, int item, const RECT *at, UINT flags)
         if (cell.right <= cell.left) continue;
         text[0] = 0;
         ListView_GetItemText(list, item, c, text, ARRAY_LEN(text));
-        if (text[0] == 0x2014 && text[1] == 0)
+        if (wcscmp(text, DASH) == 0)
             SetTextColor(dc, selected ? RGB(170, 170, 170) : C_DISABLED);
         else
             SetTextColor(dc, c == 0 || selected ? C_TEXT : RGB(204, 204, 204));

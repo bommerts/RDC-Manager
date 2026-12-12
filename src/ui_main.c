@@ -5,7 +5,6 @@
 #include "ui.h"
 
 #define MAIN_CLASS   L"RdcManagerMain"
-#define DASH         L"\u2014"          /* shown in empty cells; drawn dimmed */
 #define ID_NAV_BASE  1000
 #define ID_LIST_BASE 1100
 #define ID_ABOUT     1200
@@ -99,7 +98,7 @@ static const BtnDef kBtnsAdvanced[] = {
 static View g_views[V_COUNT] = {
     { L"Computers", L"No remote computers are remembered on this PC.",
       kColsComputers, ARRAY_LEN(kColsComputers), kBtnsComputers, ARRAY_LEN(kBtnsComputers), 0 },
-    { L"Connection defaults", L"Default.rdp doesn't exist yet. Remote Desktop Connection creates it when it first runs.",
+    { L"Connection defaults", L"",
       kColsDefaults, ARRAY_LEN(kColsDefaults), kBtnsDefaults, ARRAY_LEN(kBtnsDefaults), 0 },
     { L"Cleanup", L"",
       kColsCleanup, ARRAY_LEN(kColsCleanup), kBtnsCleanup, ARRAY_LEN(kBtnsCleanup), 0 },
@@ -448,10 +447,27 @@ static BOOL EnsureRegBackup(void)
 
 static BOOL EnsureRdpBackup(void)
 {
+    if (!Rdp_IsCurrent(&g_rdp)) {
+        Dark_Info(g_main, L"Connection defaults",
+                  L"Default.rdp changed or couldn't be read. The list will refresh. Please try again.");
+        RefreshView(V_DEFAULTS);
+        return FALSE;
+    }
     if (Backup_BeforeRdpChange()) return TRUE;
     return Dark_Dialog(g_main, L"Backup failed",
                        L"RDC Manager couldn't save a backup of Default.rdp.\n\nMake the change anyway?",
                        L"Continue without a backup", L"Cancel", BK_DANGER) == IDOK;
+}
+
+static void ReportFailures(const wchar_t *title, int failed)
+{
+    if (failed) {
+        wchar_t msg[200];
+        StringCchPrintfW(msg, ARRAY_LEN(msg),
+                         L"%d change%s couldn't be completed. Check the refreshed list and try again.",
+                         failed, failed == 1 ? L"" : L"s");
+        Dark_Info(g_main, title, msg);
+    }
 }
 
 static void SystemExe(const wchar_t *leaf, BOOL windowsDir, wchar_t *out, size_t cch)
@@ -710,9 +726,11 @@ static void Cmd_C_Add(void)
     if (!EnsureRegBackup()) return;
     if (!Host_AddToMru(name)) {
         Dark_Info(g_main, L"Add computer", L"The dropdown list couldn't be updated.");
+        RefreshView(V_COMPUTERS);
         return;
     }
-    if (user[0]) Host_SetUser(name, user);
+    if (user[0] && !Host_SetUser(name, user))
+        Dark_Info(g_main, L"Add computer", L"The computer was added, but the username couldn't be saved.");
     RefreshView(V_COMPUTERS);
     SelectHost(name);
 }
@@ -730,11 +748,14 @@ static void Cmd_C_Connect(void)
         ws_free(&t);
         return;
     }
-    if (wcschr(h->name, L'"')) return;
+    if (!ValidHost(h->name)) {
+        Dark_Info(g_main, L"Connect", L"Enter a valid computer name or IP address before connecting.");
+        return;
+    }
     SystemExe(L"mstsc.exe", FALSE, exe, ARRAY_LEN(exe));
-    if (!exe[0]) return;
     StringCchPrintfW(args, ARRAY_LEN(args), L"/v:\"%s\"", h->name);
-    ShellExecuteW(g_main, L"open", exe, args, NULL, SW_SHOWNORMAL);
+    if (!exe[0] || (INT_PTR)ShellExecuteW(g_main, L"open", exe, args, NULL, SW_SHOWNORMAL) <= 32)
+        Dark_Info(g_main, L"Connect", L"Remote Desktop Connection couldn't be opened.");
 }
 
 static void Cmd_C_EditUser(void)
@@ -761,12 +782,12 @@ static void Cmd_C_Move(int delta, BOOL toEdge)
     wchar_t name[NAME_MAX_CCH];
     MruSnap snap;
 
-    if (!h || h->mru < 0) return;
+    if (!h || h->mru < 0 || (delta < 0 ? h->mru == 0 : h->mru >= g_nMru - 1)) return;
     StringCchCopyW(name, ARRAY_LEN(name), h->name);
     if (!EnsureRegBackup()) return;
     Snap_Take(&snap);
-    if (toEdge) Host_MoveMruTo(name, delta < 0 ? 0 : MRU_MAX);
-    else Host_MoveMru(name, delta);
+    if (!(toEdge ? Host_MoveMruTo(name, delta < 0 ? 0 : MRU_MAX) : Host_MoveMru(name, delta)))
+        Dark_Info(g_main, L"Reorder", L"The dropdown list couldn't be updated.");
     RefreshView(V_COMPUTERS);
     Snap_Animate(&snap);
 }
@@ -775,7 +796,7 @@ static void Cmd_C_Remove(void)
 {
     NameList sel = SelectedHosts();
     WStr t = { 0 };
-    int i;
+    int i, failed = 0;
 
     if (!sel.n) return;
     if (sel.n == 1) {
@@ -789,8 +810,10 @@ static void Cmd_C_Remove(void)
                   L"The registry settings are backed up first. A saved password can't be restored.");
     if (Dark_Dialog(g_main, L"Remove computer", t.p, L"Remove", L"Cancel", BK_DANGER) == IDOK &&
         EnsureRegBackup()) {
-        for (i = 0; i < sel.n; i++) Host_RemoveAll(sel.v[i]);
+        for (i = 0; i < sel.n; i++)
+            if (!Host_RemoveAll(sel.v[i])) failed++;
         RefreshView(V_COMPUTERS);
+        ReportFailures(L"Remove computer", failed);
     }
     ws_free(&t);
     free(sel.v);
@@ -801,7 +824,7 @@ static void Cmd_C_ForEach(int cmd)
 {
     NameList sel = SelectedHosts();
     BOOL go = TRUE;
-    int i;
+    int i, failed = 0;
 
     if (!sel.n) return;
     if (cmd == CM_C_FCRED) {
@@ -819,18 +842,23 @@ static void Cmd_C_ForEach(int cmd)
             /* last to first, so the first selected computer ends up on top */
             for (i = sel.n - 1; i >= 0; i--) {
                 Host *h = Model_Find(&g_hosts, sel.v[i]);
-                if (h && h->mru < 0) Host_AddToMru(sel.v[i]);
+                if (h && h->mru < 0 && !Host_AddToMru(sel.v[i])) failed++;
             }
         } else for (i = 0; i < sel.n; i++) {
+            const Host *h = Model_Find(&g_hosts, sel.v[i]);
+            BOOL ok = TRUE;
+            if (!h) continue;
             switch (cmd) {
-            case CM_C_RMMRU: Host_RemoveFromMru(sel.v[i]); break;
-            case CM_C_FUSER: Host_ClearUser(sel.v[i]); break;
-            case CM_C_FCERT: Host_ClearCert(sel.v[i]); break;
-            case CM_C_FDEV:  Host_ClearDevices(sel.v[i]); break;
-            case CM_C_FCRED: Host_DeleteCred(sel.v[i]); break;
+            case CM_C_RMMRU: ok = h->mru < 0 || Host_RemoveFromMru(h->name); break;
+            case CM_C_FUSER: ok = !h->hasUser || Host_ClearUser(h->name); break;
+            case CM_C_FCERT: ok = !h->hasCert || Host_ClearCert(h->name); break;
+            case CM_C_FDEV:  ok = !h->hasDevices || Host_ClearDevices(h->name); break;
+            case CM_C_FCRED: ok = !h->hasCred || Host_DeleteCred(h->name); break;
             }
+            if (!ok) failed++;
         }
         RefreshView(V_COMPUTERS);
+        ReportFailures(L"Computers", failed);
     }
     free(sel.v);
 }
@@ -847,7 +875,7 @@ static void Cmd_C_Copy(void)
         if (i) ws_append(&t, L"\r\n");
         ws_append(&t, sel.v[i]);
     }
-    clipboard_set(g_main, t.p);
+    if (!clipboard_set(g_main, t.p)) Dark_Info(g_main, L"Copy", L"The clipboard isn't available.");
     ws_free(&t);
     free(sel.v);
 }
@@ -1238,6 +1266,7 @@ static LRESULT CALLBACK ComputersListProc(HWND h, UINT m, WPARAM w, LPARAM l, UI
             pt.x = GET_X_LPARAM(l);
             pt.y = GET_Y_LPARAM(l);
             GetClientRect(h, &client);
+            if (g_drag.state == DRAG_ACTIVE) Drag_Move(pt);
             Drag_End(PtInRect(&client, pt));
             return 0;
         }
@@ -1303,6 +1332,10 @@ static void RefreshDefaults(void)
     int keep = LV_FocusRow(lv), i;
 
     Rdp_Load(&g_rdp);
+    g_views[V_DEFAULTS].empty = g_rdp.readError
+        ? L"Default.rdp couldn't be read. Check the file and refresh before making changes."
+        : g_rdp.exists ? L"Default.rdp has no settings."
+                       : L"Default.rdp doesn't exist yet. Remote Desktop Connection creates it when it first runs.";
     LV_Begin(lv);
     for (i = 0; i < g_rdp.n; i++) {
         const RdpLine *ln = &g_rdp.v[i];
@@ -1327,7 +1360,7 @@ static void RefreshDefaults(void)
 static void SaveDefaults(const wchar_t *title)
 {
     if (!Rdp_Save(&g_rdp))
-        Dark_Info(g_main, title, L"Default.rdp couldn't be saved.");
+        Dark_Info(g_main, title, L"Default.rdp changed or couldn't be saved. The list will refresh.");
     RefreshView(V_DEFAULTS);
 }
 
@@ -1352,12 +1385,12 @@ static void Cmd_D_Edit(void)
         if (!Dark_Input(g_main, L"Edit setting", about[0] ? about : NULL,
                         label, value, ARRAY_LEN(value), NULL, NULL, 0))
             return;
-        str_trim(value);
+        if (ln->type == L'i') str_trim(value);
         if (ln->type != L'i' || IsInteger(value)) break;
         Dark_Info(g_main, L"Edit setting", L"This setting needs a whole number.");
     }
     if (!EnsureRdpBackup()) return;
-    Rdp_Set(&g_rdp, ln->name, ln->type, value);
+    Rdp_Edit(&g_rdp, (int)idx, value);
     SaveDefaults(L"Edit setting");
 }
 
@@ -1372,9 +1405,13 @@ static void Cmd_D_Add(void)
                         L"Setting name", name, ARRAY_LEN(name), L"Value", value, ARRAY_LEN(value)))
             return;
         str_trim(name);
-        str_trim(value);
         if (name[0] && !wcschr(name, L':')) {
+            if (Rdp_Find(&g_rdp, name) >= 0) {
+                Dark_Info(g_main, L"Add setting", L"That setting already exists. Select it and choose Edit to change it.");
+                return;
+            }
             type = Rdp_KnownType(name);
+            if (type == L'i') str_trim(value);
             if (!type) type = IsInteger(value) ? L'i' : L's';
             if (type != L'i' || IsInteger(value)) break;
             Dark_Info(g_main, L"Add setting", L"This setting needs a whole number.");
@@ -1415,9 +1452,9 @@ static void Cmd_D_Notepad(void)
         return;
     }
     SystemExe(L"notepad.exe", FALSE, exe, ARRAY_LEN(exe));
-    if (!exe[0]) return;
     StringCchPrintfW(args, ARRAY_LEN(args), L"\"%s\"", g_env.rdpPath);
-    ShellExecuteW(g_main, L"open", exe, args, NULL, SW_SHOWNORMAL);
+    if (!exe[0] || (INT_PTR)ShellExecuteW(g_main, L"open", exe, args, NULL, SW_SHOWNORMAL) <= 32)
+        Dark_Info(g_main, L"Open in Notepad", L"Notepad couldn't be opened.");
 }
 
 static void Cmd_D_Reset(void)
@@ -1425,12 +1462,13 @@ static void Cmd_D_Reset(void)
     if (!file_exists(g_env.rdpPath)) return;
     if (Dark_Dialog(g_main, L"Reset to defaults",
                     L"Reset Remote Desktop Connection to its default settings?\n\n"
-                    L"Default.rdp is moved to the Recycle Bin. Remote Desktop Connection "
+                    L"Default.rdp is backed up first and then removed. Remote Desktop Connection "
                     L"creates a fresh one the next time it runs.",
                     L"Reset", L"Cancel", BK_DANGER) != IDOK)
         return;
-    if (!File_Recycle(g_env.rdpPath))
-        Dark_Info(g_main, L"Reset to defaults", L"Default.rdp couldn't be moved to the Recycle Bin.");
+    if (!EnsureRdpBackup()) return;
+    if (!Rdp_IsCurrent(&g_rdp) || !File_Recycle(g_env.rdpPath))
+        Dark_Info(g_main, L"Reset to defaults", L"Default.rdp changed or couldn't be removed.");
     RefreshView(V_DEFAULTS);
 }
 
@@ -1450,22 +1488,26 @@ static void CountText(int n, const wchar_t *one, const wchar_t *many, wchar_t *o
 static void RefreshCleanup(void)
 {
     static const wchar_t yes[] = L"Yes, from Backups";
+    HostList hosts = { 0 };
     HWND lv = g_views[V_CLEANUP].list;
     int keep = LV_FocusRow(lv), counts[5] = { 0, 0, 0, 0, 0 }, i, row;
     wchar_t text[128], size[64], where[PATH_CCH + 64];
     ULONGLONG jumpBytes = 0;
     DirStat cache;
+    BOOL cacheRead;
 
-    Model_Load(&g_hosts);
-    for (i = 0; i < g_hosts.n; i++) {
-        const Host *h = &g_hosts.v[i];
+    /* The Computers list still refers to g_hosts by index while it is hidden. */
+    Model_Load(&hosts);
+    for (i = 0; i < hosts.n; i++) {
+        const Host *h = &hosts.v[i];
         if (h->mru >= 0) counts[CL_MRU]++;
         if (h->hasUser) counts[CL_USERS]++;
         if (h->hasCert) counts[CL_CERTS]++;
         if (h->hasDevices) counts[CL_DEVICES]++;
         if (h->hasCred) counts[CL_CREDS]++;
     }
-    Cache_Stat(&cache);
+    Model_Free(&hosts);
+    cacheRead = Cache_Stat(&cache);
 
     LV_Begin(lv);
     row = LV_Row(lv, CL_MRU, kCleanNames[CL_MRU]);
@@ -1499,7 +1541,9 @@ static void RefreshCleanup(void)
     LV_Cell(lv, row, 3, L"Windows Credential Manager (TERMSRV/<computer>)");
 
     row = LV_Row(lv, CL_CACHE, kCleanNames[CL_CACHE]);
-    if (cache.files > 0) {
+    if (!cacheRead) {
+        StringCchCopyW(text, ARRAY_LEN(text), L"Unavailable");
+    } else if (cache.files > 0) {
         format_size(cache.bytes, size, ARRAY_LEN(size));
         StringCchPrintfW(text, ARRAY_LEN(text), L"%d file%s, %s", cache.files, cache.files == 1 ? L"" : L"s", size);
     } else {
@@ -1527,36 +1571,33 @@ static void RefreshCleanup(void)
 static void DoCleanup(const BOOL pick[CL_COUNT])
 {
     BOOL registry = pick[CL_MRU] || pick[CL_USERS] || pick[CL_CERTS] || pick[CL_DEVICES];
-    int i, failed = 0;
+    HostList hosts = { 0 };
+    int i, failed = 0, cacheFailed = 0;
 
     if (registry && !EnsureRegBackup()) return;
-    Model_Load(&g_hosts);
-    if (pick[CL_MRU]) Mru_Write(NULL, 0);
-    for (i = 0; i < g_hosts.n; i++) {
-        const Host *h = &g_hosts.v[i];
-        if (pick[CL_USERS] && h->hasUser) Host_ClearUser(h->name);
-        if (pick[CL_CERTS] && h->hasCert) Host_ClearCert(h->name);
-        if (pick[CL_DEVICES] && h->hasDevices) Host_ClearDevices(h->name);
-        if (pick[CL_CREDS] && h->hasCred) Host_DeleteCred(h->name);
+    Model_Load(&hosts);
+    if (pick[CL_MRU] && !Mru_Write(NULL, 0)) failed++;
+    for (i = 0; i < hosts.n; i++) {
+        const Host *h = &hosts.v[i];
+        if (pick[CL_USERS] && h->hasUser && !Host_ClearUser(h->name)) failed++;
+        if (pick[CL_CERTS] && h->hasCert && !Host_ClearCert(h->name)) failed++;
+        if (pick[CL_DEVICES] && h->hasDevices && !Host_ClearDevices(h->name)) failed++;
+        if (pick[CL_CREDS] && h->hasCred && !Host_DeleteCred(h->name)) failed++;
     }
-    if (pick[CL_CACHE]) Cache_Clear(NULL, &failed);
-    if (pick[CL_JUMP] && !Jump_Clear())
-        Dark_Info(g_main, L"Cleanup", L"The taskbar jump list couldn't be deleted. It may be in use.");
-    if (failed) {
-        WStr t = { 0 };
-        ws_appendf(&t, L"%d screen cache file%s couldn't be deleted because an open Remote Desktop "
-                       L"session is using %s.\n\nClose the session and try again.",
-                   failed, failed == 1 ? L"" : L"s", failed == 1 ? L"it" : L"them");
-        Dark_Info(g_main, L"Cleanup", t.p);
-        ws_free(&t);
-    }
+    Model_Free(&hosts);
+    if (pick[CL_CACHE]) Cache_Clear(NULL, &cacheFailed);
+    if (pick[CL_JUMP] && !Jump_Clear()) failed++;
     RefreshView(V_CLEANUP);
+    ReportFailures(L"Cleanup", failed);
+    if (cacheFailed)
+        Dark_Info(g_main, L"Cleanup", L"Some screen cache files couldn't be removed. "
+                  L"Close any open Remote Desktop sessions and check folder access.");
 }
 
 static void Cmd_X_Clear(BOOL everything)
 {
     HWND lv = g_views[V_CLEANUP].list;
-    BOOL pick[CL_COUNT] = { 0 }, any = FALSE, permanent;
+    BOOL pick[CL_COUNT] = { 0 }, any = FALSE;
     WStr t = { 0 };
     int i = -1, c;
 
@@ -1573,13 +1614,13 @@ static void Cmd_X_Clear(BOOL everything)
     if (!any) return;
 
     ws_append(&t, everything ? L"Clear everything Remote Desktop remembers?\n" : L"Clear these items?\n");
-    for (c = 0; c < CL_COUNT; c++)
-        if (pick[c]) ws_appendf(&t, L"\n     \u2022  %s", kCleanNames[c]);
-    permanent = pick[CL_CREDS] || pick[CL_CACHE] || pick[CL_JUMP];
+    for (c = 0; c < CL_COUNT; c++) {
+        if (!pick[c]) continue;
+        ws_appendf(&t, L"\n     \u2022  %s", kCleanNames[c]);
+        if (c == CL_CREDS || c == CL_CACHE || c == CL_JUMP) ws_append(&t, L" (permanent)");
+    }
     if (pick[CL_MRU] || pick[CL_USERS] || pick[CL_CERTS] || pick[CL_DEVICES])
         ws_append(&t, L"\n\nThe registry settings are backed up first, so they can be restored from Backups.");
-    if (permanent)
-        ws_append(&t, L"\n\nSaved passwords, the screen cache and the jump list are deleted permanently.");
     if (Dark_Dialog(g_main, L"Cleanup", t.p, L"Clear", L"Cancel", BK_DANGER) == IDOK)
         DoCleanup(pick);
     ws_free(&t);
@@ -1590,8 +1631,12 @@ static void Cmd_X_Clear(BOOL everything)
 static void RefreshBackups(void)
 {
     HWND lv = g_views[V_BACKUPS].list;
-    int keep = LV_FocusRow(lv), i;
+    LPARAM selected = LV_Single(lv);
+    wchar_t keep[PATH_CCH] = L"";
+    int rowToSelect = -1, i;
 
+    if (selected >= 0 && selected < g_nBackups)
+        StringCchCopyW(keep, ARRAY_LEN(keep), g_backups[selected].path);
     free(g_backups);
     g_backups = NULL;
     g_nBackups = Backup_List(&g_backups);
@@ -1604,6 +1649,7 @@ static void RefreshBackups(void)
 
         format_filetime(&b->time, text, ARRAY_LEN(text));
         row = LV_Row(lv, i, text);
+        if (keep[0] && str_ieq(keep, b->path)) rowToSelect = row;
         LV_Cell(lv, row, 1, b->isRdp ? L"Default.rdp" : L"Registry settings");
         LV_Cell(lv, row, 2, str_ieq(b->kind, L"auto") ? L"Before a change"
                           : str_ieq(b->kind, L"prerestore") ? L"Before a restore"
@@ -1613,15 +1659,15 @@ static void RefreshBackups(void)
         LV_Cell(lv, row, 4, b->file);
     }
     LV_End(lv);
-    LV_RestoreRow(lv, keep);
+    if (rowToSelect >= 0) LV_SelectOnly(lv, rowToSelect);
 }
 
 static void Cmd_B_Now(void)
 {
-    if (!Backup_Create(L"manual", TRUE, TRUE))
-        Dark_Info(g_main, L"Back up now", L"The backup couldn't be saved.");
+    BOOL ok = Backup_Create(L"manual", TRUE, TRUE);
+    if (!ok) Dark_Info(g_main, L"Back up now", L"Some settings couldn't be backed up.");
     RefreshView(V_BACKUPS);
-    if (ListView_GetItemCount(g_views[V_BACKUPS].list) > 0)
+    if (ok && ListView_GetItemCount(g_views[V_BACKUPS].list) > 0)
         LV_SelectOnly(g_views[V_BACKUPS].list, 0);
 }
 
@@ -1658,27 +1704,31 @@ static void Cmd_B_Restore(void)
 static void Cmd_B_Delete(void)
 {
     HWND lv = g_views[V_BACKUPS].list;
-    int n = LV_SelCount(lv), i = -1;
+    int n = LV_SelCount(lv), i = -1, failed = 0;
     WStr t = { 0 };
 
     if (n <= 0) return;
     if (n == 1) ws_append(&t, L"Delete this backup?");
     else ws_appendf(&t, L"Delete these %d backups?", n);
-    ws_append(&t, L"\n\nDeleted backups go to the Recycle Bin.");
+    if (!g_demo) ws_append(&t, L"\n\nDeleted backups go to the Recycle Bin.");
     if (Dark_Dialog(g_main, L"Delete backup", t.p, L"Delete", L"Cancel", BK_DANGER) == IDOK) {
+        g_modalDepth++; /* shell operations can pump activation messages while the list is in use */
         while ((i = LV_Next(lv, i)) != -1) {
             LPARAM idx = LV_Param(lv, i);
-            if (idx >= 0 && idx < g_nBackups) File_Recycle(g_backups[idx].path);
+            if (idx >= 0 && idx < g_nBackups && !File_Recycle(g_backups[idx].path)) failed++;
         }
+        g_modalDepth--;
         RefreshView(V_BACKUPS);
+        ReportFailures(L"Delete backup", failed);
     }
     ws_free(&t);
 }
 
 static void Cmd_B_Folder(void)
 {
-    dir_ensure(g_env.backupDir);
-    ShellExecuteW(g_main, L"open", g_env.backupDir, NULL, NULL, SW_SHOWNORMAL);
+    if (!dir_ensure(g_env.backupDir) ||
+        (INT_PTR)ShellExecuteW(g_main, L"open", g_env.backupDir, NULL, NULL, SW_SHOWNORMAL) <= 32)
+        Dark_Info(g_main, L"Backups", L"The backup folder couldn't be opened.");
 }
 
 /* ------------------------------------------------------------- advanced */
@@ -1715,15 +1765,15 @@ static void AdvWalk(HWND lv, HKEY hive, const wchar_t *hiveLong, const wchar_t *
     DWORD i;
     HKEY k;
 
-    if (depth > 6) return;
+    if (depth > 6 || g_nAdv >= 3000) return;
     if (RegOpenKeyExW(hive, path, 0, KEY_READ | KEY_WOW64_64KEY, &k) != ERROR_SUCCESS) return;
 
-    for (i = 0;; i++) {
+    for (i = 0; g_nAdv < 3000; i++) {
         DWORD cch = ARRAY_LEN(name), type = 0, cb = 0;
         LSTATUS s = RegEnumValueW(k, i, name, &cch, NULL, &type, NULL, &cb);
         BYTE *data;
 
-        if (s == ERROR_MORE_DATA) continue;
+        if (s == ERROR_MORE_DATA || (s == ERROR_SUCCESS && cb > FILE_LIMIT)) continue;
         if (s != ERROR_SUCCESS) break;
         if (mode == 2 && str_istarts(name, L"MRU") && name[3] >= L'0' && name[3] <= L'9' && !name[4])
             continue;
@@ -1735,7 +1785,7 @@ static void AdvWalk(HWND lv, HKEY hive, const wchar_t *hiveLong, const wchar_t *
         free(data);
     }
 
-    for (i = 0;; i++) {
+    for (i = 0; g_nAdv < 3000; i++) {
         DWORD cch = ARRAY_LEN(name);
         LSTATUS s = RegEnumKeyExW(k, i, name, &cch, NULL, NULL, NULL, NULL);
 
@@ -1757,12 +1807,14 @@ static void RefreshAdvanced(void)
     g_nAdv = 0;
     LV_Begin(lv);
     AdvWalk(lv, HKEY_CURRENT_USER, L"HKEY_CURRENT_USER", L"HKCU", g_env.regRoot, 1, 0);
-    AdvWalk(lv, HKEY_CURRENT_USER, L"HKEY_CURRENT_USER", L"HKCU",
-            L"Software\\Policies\\Microsoft\\Windows NT\\Terminal Services", 0, 0);
-    AdvWalk(lv, HKEY_LOCAL_MACHINE, L"HKEY_LOCAL_MACHINE", L"HKLM",
-            L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", 0, 0);
-    AdvWalk(lv, HKEY_LOCAL_MACHINE, L"HKEY_LOCAL_MACHINE", L"HKLM",
-            L"SOFTWARE\\Microsoft\\Terminal Server Client", 0, 0);
+    if (!g_demo) {
+        AdvWalk(lv, HKEY_CURRENT_USER, L"HKEY_CURRENT_USER", L"HKCU",
+                L"Software\\Policies\\Microsoft\\Windows NT\\Terminal Services", 0, 0);
+        AdvWalk(lv, HKEY_LOCAL_MACHINE, L"HKEY_LOCAL_MACHINE", L"HKLM",
+                L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", 0, 0);
+        AdvWalk(lv, HKEY_LOCAL_MACHINE, L"HKEY_LOCAL_MACHINE", L"HKLM",
+                L"SOFTWARE\\Microsoft\\Terminal Server Client", 0, 0);
+    }
     LV_End(lv);
     LV_RestoreRow(lv, keep);
 }
@@ -1774,6 +1826,10 @@ static void Cmd_A_Regedit(void)
     wchar_t last[800], exe[MAX_PATH + 32];
     HKEY k;
 
+    if (g_demo) {
+        Dark_Info(g_main, L"Registry Editor", L"Demo mode leaves Registry Editor and its settings alone.");
+        return;
+    }
     if (idx >= 0 && idx < g_nAdv)
         StringCchPrintfW(last, ARRAY_LEN(last), L"Computer\\%s", g_adv[idx].key);
     else
@@ -1786,8 +1842,8 @@ static void Cmd_A_Regedit(void)
         RegCloseKey(k);
     }
     SystemExe(L"regedit.exe", TRUE, exe, ARRAY_LEN(exe));
-    if (!exe[0]) return;
-    ShellExecuteW(g_main, L"open", exe, L"/m", NULL, SW_SHOWNORMAL);
+    if (!exe[0] || (INT_PTR)ShellExecuteW(g_main, L"open", exe, L"/m", NULL, SW_SHOWNORMAL) <= 32)
+        Dark_Info(g_main, L"Advanced", L"Registry Editor couldn't be opened.");
 }
 
 static void Cmd_A_Copy(void)
@@ -1805,7 +1861,7 @@ static void Cmd_A_Copy(void)
     ListView_GetItemText(lv, row, 1, name, ARRAY_LEN(name));
     ListView_GetItemText(lv, row, 2, value, ARRAY_LEN(value));
     ws_appendf(&t, L"%s\r\n%s = %s", g_adv[idx].key, name, value);
-    clipboard_set(g_main, t.p);
+    if (!clipboard_set(g_main, t.p)) Dark_Info(g_main, L"Copy", L"The clipboard isn't available.");
     ws_free(&t);
 }
 
@@ -1831,9 +1887,10 @@ static void UpdateButtons(void)
         break;
     case V_DEFAULTS:
         EnableBtn(g_view, CM_D_EDIT, n == 1);
+        EnableBtn(g_view, CM_D_ADD, !g_rdp.readError);
         EnableBtn(g_view, CM_D_DELETE, n > 0);
         EnableBtn(g_view, CM_D_NOTEPAD, g_rdp.exists);
-        EnableBtn(g_view, CM_D_RESET, g_rdp.exists);
+        EnableBtn(g_view, CM_D_RESET, g_rdp.exists && !g_rdp.readError);
         break;
     case V_CLEANUP:
         EnableBtn(g_view, CM_X_CLEAR, n > 0);

@@ -39,8 +39,16 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
     icc.dwICC = ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icc);
 
-    if (demo) Demo_Setup();
-    else Env_InitReal();
+    if (demo) {
+        if (!Demo_Setup()) {
+            MessageBoxW(NULL, L"RDC Manager couldn't create a private demo folder and registry key.",
+                        RDCM_NAME, MB_OK | MB_ICONERROR);
+            CoUninitialize();
+            return 1;
+        }
+    } else {
+        Env_InitReal();
+    }
 
     Dark_InitApp();
     Theme_SetDpi((int)GetDpiForSystem());

@@ -6,22 +6,46 @@
 
 typedef void (*FileFn)(const wchar_t *path, const WIN32_FIND_DATAW *fd, void *ctx);
 
-static void for_each_cache_file(FileFn fn, void *ctx)
+/* Only the numbered bitmap cache files belong to this cleanup operation. */
+static BOOL cache_file(const wchar_t *name)
+{
+    BOOL legacy = str_istarts(name, L"bcache");
+    const wchar_t *p;
+    size_t digits;
+
+    if (!legacy && !str_istarts(name, L"Cache")) return FALSE;
+    p = name + (legacy ? 6 : 5);
+    digits = wcsspn(p, L"0123456789");
+    return digits && str_ieq(p + digits, legacy ? L".bmc" : L".bin");
+}
+
+static BOOL for_each_cache_file(FileFn fn, void *ctx)
 {
     wchar_t pattern[PATH_CCH], path[PATH_CCH];
     WIN32_FIND_DATAW fd;
     HANDLE h;
+    DWORD attrs;
+    BOOL ok = TRUE;
 
-    if (!g_env.cacheDir[0]) return;
-    path_join(pattern, ARRAY_LEN(pattern), g_env.cacheDir, L"*");
+    if (!path_join(pattern, ARRAY_LEN(pattern), g_env.cacheDir, L"*")) return FALSE;
+    attrs = GetFileAttributesW(g_env.cacheDir);
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return FALSE;
     h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        path_join(path, ARRAY_LEN(path), g_env.cacheDir, fd.cFileName);
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        if (!cache_file(fd.cFileName)) continue;
+        if (!path_join(path, ARRAY_LEN(path), g_env.cacheDir, fd.cFileName)) {
+            ok = FALSE;
+            continue;
+        }
         fn(path, &fd, ctx);
     } while (FindNextFileW(h, &fd));
+    if (GetLastError() != ERROR_NO_MORE_FILES) ok = FALSE;
     FindClose(h);
+    return ok;
 }
 
 static void stat_fn(const wchar_t *path, const WIN32_FIND_DATAW *fd, void *ctx)
@@ -33,11 +57,11 @@ static void stat_fn(const wchar_t *path, const WIN32_FIND_DATAW *fd, void *ctx)
 }
 
 /* Counts the files mstsc keeps in its screen (bitmap) cache. */
-void Cache_Stat(DirStat *st)
+BOOL Cache_Stat(DirStat *st)
 {
     st->files = 0;
     st->bytes = 0;
-    for_each_cache_file(stat_fn, st);
+    return for_each_cache_file(stat_fn, st);
 }
 
 typedef struct ClearCtx { int deleted, failed; } ClearCtx;
@@ -45,17 +69,20 @@ typedef struct ClearCtx { int deleted, failed; } ClearCtx;
 static void clear_fn(const wchar_t *path, const WIN32_FIND_DATAW *fd, void *ctx)
 {
     ClearCtx *c = (ClearCtx *)ctx;
-    if (fd->dwFileAttributes & FILE_ATTRIBUTE_READONLY)
-        SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+    BOOL cleared = (fd->dwFileAttributes & FILE_ATTRIBUTE_READONLY) &&
+                   SetFileAttributesW(path, fd->dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
     if (DeleteFileW(path)) c->deleted++;
-    else c->failed++;
+    else {
+        if (cleared) SetFileAttributesW(path, fd->dwFileAttributes);
+        c->failed++;
+    }
 }
 
 /* Deletes the cache files. Files held open by a live session are counted as failed. */
 void Cache_Clear(int *deleted, int *failed)
 {
     ClearCtx c = { 0, 0 };
-    for_each_cache_file(clear_fn, &c);
+    if (!for_each_cache_file(clear_fn, &c)) c.failed++;
     if (deleted) *deleted = c.deleted;
     if (failed) *failed = c.failed;
 }
@@ -69,13 +96,19 @@ BOOL Jump_Stat(ULONGLONG *bytes)
     return hasA || hasB;
 }
 
+static BOOL delete_if_present(const wchar_t *path)
+{
+    if (!path[0]) return FALSE;
+    if (DeleteFileW(path)) return TRUE;
+    return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
+}
+
 /* Removes the "recent" list shown when right-clicking Remote Desktop Connection on the taskbar. */
 BOOL Jump_Clear(void)
 {
-    BOOL ok = TRUE;
-    if (g_env.jumpAuto[0] && file_exists(g_env.jumpAuto) && !DeleteFileW(g_env.jumpAuto)) ok = FALSE;
-    if (g_env.jumpCustom[0] && file_exists(g_env.jumpCustom) && !DeleteFileW(g_env.jumpCustom)) ok = FALSE;
-    return ok;
+    BOOL autoOk = delete_if_present(g_env.jumpAuto);
+    BOOL customOk = delete_if_present(g_env.jumpCustom);
+    return autoOk && customOk;
 }
 
 /* Sends a file to the Recycle Bin. */
@@ -85,7 +118,8 @@ BOOL File_Recycle(const wchar_t *path)
     SHFILEOPSTRUCTW op;
     size_t len = wcslen(path);
 
-    if (len + 2 > ARRAY_LEN(from)) return FALSE;
+    if (len + 2 > ARRAY_LEN(from) || !file_exists(path)) return FALSE;
+    if (g_env.sandbox) return DeleteFileW(path);    /* demo data stays out of the real Recycle Bin */
     ZeroMemory(from, sizeof(from));             /* the path list must end with two NULs */
     memcpy(from, path, len * sizeof(wchar_t));
 

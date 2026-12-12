@@ -45,6 +45,7 @@
 #define NAME_MAX_CCH  260
 #define PATH_CCH      1024
 #define MRU_MAX       10
+#define FILE_LIMIT    (16u * 1024u * 1024u)   /* files the app must be able to read back */
 #define ARRAY_LEN(a)  (sizeof(a) / sizeof((a)[0]))
 
 /* ------------------------------------------------------------------ env */
@@ -87,14 +88,16 @@ void ws_appendf(WStr *s, const wchar_t *fmt, ...);
 BOOL str_ieq(const wchar_t *a, const wchar_t *b);
 BOOL str_istarts(const wchar_t *s, const wchar_t *prefix);
 void str_trim(wchar_t *s);
-void path_join(wchar_t *out, size_t cch, const wchar_t *dir, const wchar_t *leaf);
+BOOL path_join(wchar_t *out, size_t cch, const wchar_t *dir, const wchar_t *leaf);
 
 BOOL file_exists(const wchar_t *path);
+BOOL file_missing(const wchar_t *path);
 BOOL file_size(const wchar_t *path, ULONGLONG *size);
 BOOL dir_ensure(const wchar_t *path);
 BOOL file_read_all(const wchar_t *path, BYTE **data, DWORD *size);
 BOOL file_write_atomic(const wchar_t *path, const void *data, DWORD size);
-_Ret_notnull_ wchar_t *text_decode(const BYTE *data, DWORD size, BOOL *wasUtf16);
+BOOL file_write_new(const wchar_t *path, const void *data, DWORD size);
+_Ret_maybenull_ wchar_t *text_decode(const BYTE *data, DWORD size, BOOL *wasUtf16);
 BOOL text_write_utf16(const wchar_t *path, const wchar_t *text, size_t cch);
 
 void format_size(ULONGLONG bytes, wchar_t *out, int cch);
@@ -123,6 +126,7 @@ typedef struct CredInfo {
 } CredInfo;
 
 LSTATUS Reg_OpenSub(const wchar_t *sub, REGSAM sam, BOOL create, HKEY *out);
+BOOL    Reg_DeleteBranch(const wchar_t *parent, const wchar_t *name);
 BOOL    Reg_GetSz(HKEY k, const wchar_t *name, wchar_t *out, DWORD cch);
 void    Reg_FormatValue(DWORD type, const BYTE *data, DWORD cb, wchar_t *out, int cch);
 const wchar_t *Reg_TypeName(DWORD type);
@@ -143,7 +147,7 @@ BOOL Host_ClearUser(const wchar_t *host);
 BOOL Host_ClearCert(const wchar_t *host);
 BOOL Host_ClearDevices(const wchar_t *host);
 BOOL Host_DeleteCred(const wchar_t *host);
-void Host_RemoveAll(const wchar_t *host);
+BOOL Host_RemoveAll(const wchar_t *host);
 
 int  Creds_List(CredInfo **out);                /* caller frees *out */
 
@@ -179,12 +183,16 @@ typedef struct RdpLine {
 typedef struct RdpFile {
     RdpLine *v;
     int      n, cap;
-    BOOL     exists;
+    BOOL     exists, readError;
+    BYTE    *original;               /* detect edits by other programs before saving */
+    DWORD    originalSize;
 } RdpFile;
 
 BOOL Rdp_Load(RdpFile *f);
 void Rdp_Free(RdpFile *f);
-BOOL Rdp_Save(const RdpFile *f);
+BOOL Rdp_IsCurrent(const RdpFile *f);
+BOOL Rdp_Save(RdpFile *f);
+void Rdp_Edit(RdpFile *f, int index, const wchar_t *value);
 int  Rdp_Find(const RdpFile *f, const wchar_t *name);
 void Rdp_Set(RdpFile *f, const wchar_t *name, wchar_t type, const wchar_t *value);
 void Rdp_Delete(RdpFile *f, int index);
@@ -195,7 +203,7 @@ wchar_t        Rdp_KnownType(const wchar_t *name);
 
 typedef struct DirStat { int files; ULONGLONG bytes; } DirStat;
 
-void Cache_Stat(DirStat *st);
+BOOL Cache_Stat(DirStat *st);
 void Cache_Clear(int *deleted, int *failed);
 BOOL Jump_Stat(ULONGLONG *bytes);               /* TRUE when a jump list file exists */
 BOOL Jump_Clear(void);

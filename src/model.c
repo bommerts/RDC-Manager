@@ -25,6 +25,19 @@ LSTATUS Reg_OpenSub(const wchar_t *sub, REGSAM sam, BOOL create, HKEY *out)
     return RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, sam, out);
 }
 
+BOOL Reg_DeleteBranch(const wchar_t *parent, const wchar_t *name)
+{
+    HKEY k;
+    LSTATUS s;
+    if (!name || !name[0] || wcschr(name, L'\\')) return FALSE;
+    s = Reg_OpenSub(parent, KEY_READ | KEY_WRITE | DELETE, FALSE, &k);
+    if (s == ERROR_SUCCESS) {
+        s = RegDeleteTreeW(k, name);
+        RegCloseKey(k);
+    }
+    return s == ERROR_SUCCESS || s == ERROR_FILE_NOT_FOUND || s == ERROR_PATH_NOT_FOUND;
+}
+
 BOOL Reg_GetSz(HKEY k, const wchar_t *name, wchar_t *out, DWORD cch)
 {
     DWORD cb = cch * sizeof(wchar_t);
@@ -135,7 +148,10 @@ int Creds_List(CredInfo **out)
         for (i = 0;; i++) {
             wchar_t name[NAME_MAX_CCH], user[NAME_MAX_CCH];
             DWORD cch = ARRAY_LEN(name);
-            if (RegEnumValueW(k, i, name, &cch, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+            LSTATUS s = RegEnumValueW(k, i, name, &cch, NULL, NULL, NULL, NULL);
+            if (s == ERROR_MORE_DATA) continue;
+            if (s != ERROR_SUCCESS) break;
+            if (!name[0]) continue;
             Reg_GetSz(k, name, user, ARRAY_LEN(user));
             v = (CredInfo *)xrealloc(v, ((size_t)n + 1) * sizeof(CredInfo));
             StringCchCopyW(v[n].host, NAME_MAX_CCH, name);
@@ -149,7 +165,8 @@ int Creds_List(CredInfo **out)
         if (!CredEnumerateW(CRED_PREFIX L"*", 0, &count, &creds)) return 0;
         for (i = 0; i < count; i++) {
             const wchar_t *target = creds[i]->TargetName;
-            if (!target || !str_istarts(target, CRED_PREFIX) || !target[CRED_PREFIX_LEN]) continue;
+            if (!target || !str_istarts(target, CRED_PREFIX) || !target[CRED_PREFIX_LEN] ||
+                wcslen(target + CRED_PREFIX_LEN) >= NAME_MAX_CCH) continue;
             v = (CredInfo *)xrealloc(v, ((size_t)n + 1) * sizeof(CredInfo));
             StringCchCopyW(v[n].host, NAME_MAX_CCH, target + CRED_PREFIX_LEN);
             StringCchCopyW(v[n].user, NAME_MAX_CCH, creds[i]->UserName ? creds[i]->UserName : L"");
@@ -161,16 +178,19 @@ int Creds_List(CredInfo **out)
     return n;
 }
 
-BOOL Host_DeleteCred(const wchar_t *host)
+static BOOL delete_cred(const wchar_t *host, BOOL missingOk)
 {
     BOOL any = FALSE;
 
+    if (!host || !host[0] || wcslen(host) >= NAME_MAX_CCH) return FALSE;
     if (g_env.sandbox) {
         HKEY k;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, g_env.credKey, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
-            any = RegDeleteValueW(k, host) == ERROR_SUCCESS;
+        LSTATUS s = RegOpenKeyExW(HKEY_CURRENT_USER, g_env.credKey, 0, KEY_SET_VALUE, &k);
+        if (s == ERROR_SUCCESS) {
+            s = RegDeleteValueW(k, host);
             RegCloseKey(k);
         }
+        return s == ERROR_SUCCESS || (missingOk && s == ERROR_FILE_NOT_FOUND);
     } else {
         static const DWORD types[] = {
             CRED_TYPE_GENERIC, CRED_TYPE_DOMAIN_PASSWORD,
@@ -180,10 +200,17 @@ BOOL Host_DeleteCred(const wchar_t *host)
         size_t i;
         if (FAILED(StringCchPrintfW(target, ARRAY_LEN(target), CRED_PREFIX L"%s", host)))
             return FALSE;
-        for (i = 0; i < ARRAY_LEN(types); i++)
+        for (i = 0; i < ARRAY_LEN(types); i++) {
             if (CredDeleteW(target, types[i], 0)) any = TRUE;
+            else if (GetLastError() != ERROR_NOT_FOUND) return FALSE;
+        }
     }
-    return any;
+    return any || missingOk;
+}
+
+BOOL Host_DeleteCred(const wchar_t *host)
+{
+    return delete_cred(host, FALSE);
 }
 
 /* ------------------------------------------------------------ host list */
@@ -296,18 +323,29 @@ void Model_Load(HostList *list)
 
 /* ------------------------------------------------------------- dropdown */
 
-/* Reads MRU0..MRU9 in order, skipping gaps, blanks and duplicates. */
-int Mru_Read(wchar_t names[MRU_MAX][NAME_MAX_CCH])
+/* Show all readable entries, but never rewrite a partially read dropdown. */
+static int read_mru(wchar_t names[MRU_MAX][NAME_MAX_CCH], BOOL forEdit)
 {
     HKEY k;
     int n = 0, i, j;
+    LSTATUS s = Reg_OpenSub(L"Default", KEY_READ, FALSE, &k);
 
-    if (Reg_OpenSub(L"Default", KEY_READ, FALSE, &k) != ERROR_SUCCESS) return 0;
+    if (s == ERROR_FILE_NOT_FOUND || s == ERROR_PATH_NOT_FOUND) return 0;
+    if (s != ERROR_SUCCESS) return forEdit ? -1 : 0;
     for (i = 0; i < MRU_MAX; i++) {
-        wchar_t vn[16], val[NAME_MAX_CCH];
+        wchar_t vn[16], val[NAME_MAX_CCH] = L"";
+        DWORD cb = sizeof(val);
         BOOL dup = FALSE;
         StringCchPrintfW(vn, ARRAY_LEN(vn), L"MRU%d", i);
-        if (!Reg_GetSz(k, vn, val, ARRAY_LEN(val)) || !val[0]) continue;
+        s = RegGetValueW(k, NULL, vn, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                         NULL, val, &cb);
+        if (s == ERROR_FILE_NOT_FOUND) continue;
+        if (s != ERROR_SUCCESS || cb != (wcsnlen_s(val, ARRAY_LEN(val)) + 1) * sizeof(wchar_t)) {
+            if (!forEdit) continue;
+            RegCloseKey(k);
+            return -1;
+        }
+        if (!val[0]) continue;
         for (j = 0; j < n; j++)
             if (str_ieq(names[j], val)) dup = TRUE;
         if (dup) continue;
@@ -317,15 +355,23 @@ int Mru_Read(wchar_t names[MRU_MAX][NAME_MAX_CCH])
     return n;
 }
 
+int Mru_Read(wchar_t names[MRU_MAX][NAME_MAX_CCH])
+{
+    return read_mru(names, FALSE);
+}
+
 /* Rewrites the dropdown as MRU0..MRU(count-1) with no gaps. */
 BOOL Mru_Write(wchar_t names[][NAME_MAX_CCH], int count)
 {
     HKEY k;
+    LSTATUS status;
     BOOL ok = TRUE;
     int i;
 
-    if (count > MRU_MAX) count = MRU_MAX;
-    if (Reg_OpenSub(L"Default", KEY_READ | KEY_WRITE, TRUE, &k) != ERROR_SUCCESS) return FALSE;
+    if (count < 0 || count > MRU_MAX || (count && !names)) return FALSE;
+    status = Reg_OpenSub(L"Default", KEY_SET_VALUE, count != 0, &k);
+    if (!count && (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND)) return TRUE;
+    if (status != ERROR_SUCCESS) return FALSE;
     for (i = 0; i < MRU_MAX; i++) {
         wchar_t vn[16];
         StringCchPrintfW(vn, ARRAY_LEN(vn), L"MRU%d", i);
@@ -355,8 +401,9 @@ BOOL Host_AddToMru(const wchar_t *host)
     wchar_t cur[MRU_MAX][NAME_MAX_CCH], next[MRU_MAX][NAME_MAX_CCH];
     int n, i, count = 0;
 
-    if (!host || !host[0] || wcslen(host) >= NAME_MAX_CCH) return FALSE;
-    n = Mru_Read(cur);
+    if (!host_key_ok(host)) return FALSE;
+    n = read_mru(cur, TRUE);
+    if (n < 0) return FALSE;
     StringCchCopyW(next[count++], NAME_MAX_CCH, host);
     for (i = 0; i < n && count < MRU_MAX; i++) {
         if (str_ieq(cur[i], host)) continue;
@@ -368,8 +415,9 @@ BOOL Host_AddToMru(const wchar_t *host)
 BOOL Host_RemoveFromMru(const wchar_t *host)
 {
     wchar_t cur[MRU_MAX][NAME_MAX_CCH];
-    int n = Mru_Read(cur), at, i;
+    int n = read_mru(cur, TRUE), at, i;
 
+    if (n < 0) return FALSE;
     at = mru_index(cur, n, host);
     if (at < 0) return TRUE;
     for (i = at; i < n - 1; i++)
@@ -381,7 +429,7 @@ BOOL Host_RemoveFromMru(const wchar_t *host)
 BOOL Host_MoveMru(const wchar_t *host, int delta)
 {
     wchar_t cur[MRU_MAX][NAME_MAX_CCH], tmp[NAME_MAX_CCH];
-    int n = Mru_Read(cur), at, to;
+    int n = read_mru(cur, TRUE), at, to;
 
     at = mru_index(cur, n, host);
     if (at < 0) return FALSE;
@@ -400,7 +448,7 @@ BOOL Host_MoveMru(const wchar_t *host, int delta)
 BOOL Host_MoveMruTo(const wchar_t *host, int to)
 {
     wchar_t cur[MRU_MAX][NAME_MAX_CCH], tmp[NAME_MAX_CCH];
-    int n = Mru_Read(cur), at, i;
+    int n = read_mru(cur, TRUE), at, i;
 
     if (n > MRU_MAX) n = MRU_MAX;
     at = mru_index(cur, n, host);
@@ -496,16 +544,10 @@ BOOL Host_ClearDevices(const wchar_t *host)
 }
 
 /* Forgets a computer completely. */
-void Host_RemoveAll(const wchar_t *host)
+BOOL Host_RemoveAll(const wchar_t *host)
 {
-    HKEY k;
-
-    Host_RemoveFromMru(host);
-    if (host_key_ok(host) && Reg_OpenSub(L"Servers", KEY_READ | KEY_WRITE, FALSE, &k) == ERROR_SUCCESS) {
-        RegDeleteTreeW(k, host);
-        RegDeleteKeyW(k, host);
-        RegCloseKey(k);
-    }
-    Host_ClearDevices(host);
-    Host_DeleteCred(host);
+    /* Leave the irreversible step until the other changes have succeeded. */
+    return host && host[0] && Host_RemoveFromMru(host) &&
+           (!host_key_ok(host) || Reg_DeleteBranch(L"Servers", host)) &&
+           Host_ClearDevices(host) && delete_cred(host, TRUE);
 }

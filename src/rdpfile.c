@@ -129,21 +129,27 @@ void Rdp_Free(RdpFile *f)
         free(f->v[i].value);
     }
     free(f->v);
+    free(f->original);
     ZeroMemory(f, sizeof(*f));
 }
 
-/* Loads Default.rdp. Returns FALSE (with an empty list) when there is no file. */
+/* Only a genuinely missing file can be treated as a new, empty document. */
 BOOL Rdp_Load(RdpFile *f)
 {
-    BYTE *data = NULL;
-    DWORD size = 0;
     wchar_t *text, *p;
 
     Rdp_Free(f);
-    if (!g_env.rdpPath[0] || !file_read_all(g_env.rdpPath, &data, &size)) return FALSE;
+    if (!file_read_all(g_env.rdpPath, &f->original, &f->originalSize)) {
+        f->readError = !file_missing(g_env.rdpPath);
+        f->exists = file_exists(g_env.rdpPath);
+        return FALSE;
+    }
     f->exists = TRUE;
-    text = text_decode(data, size, NULL);
-    free(data);
+    text = text_decode(f->original, f->originalSize, NULL);
+    if (!text) {
+        f->readError = TRUE;
+        return FALSE;
+    }
 
     p = text;
     while (*p) {
@@ -152,7 +158,7 @@ BOOL Rdp_Load(RdpFile *f)
 
         while (*end && *end != L'\n') end++;
         p = *end ? end + 1 : end;
-        while (end > line && (end[-1] == L'\r' || end[-1] == L' ' || end[-1] == L'\t')) end--;
+        if (end > line && end[-1] == L'\r') end--;
         *end = 0;
         if (!*line) continue;
 
@@ -171,14 +177,29 @@ BOOL Rdp_Load(RdpFile *f)
     return TRUE;
 }
 
-BOOL Rdp_Save(const RdpFile *f)
+/* Notepad or Remote Desktop may have changed the file while a dialog was open. */
+BOOL Rdp_IsCurrent(const RdpFile *f)
+{
+    BYTE *data = NULL;
+    DWORD size = 0;
+    BOOL same;
+
+    if (f->readError) return FALSE;
+    if (!f->exists) return file_missing(g_env.rdpPath);
+    if (!file_read_all(g_env.rdpPath, &data, &size)) return FALSE;
+    same = size == f->originalSize && memcmp(data, f->original, size) == 0;
+    free(data);
+    return same;
+}
+
+BOOL Rdp_Save(RdpFile *f)
 {
     WStr out = { 0 };
-    BOOL ok;
+    DWORD size;
     int i;
 
-    if (!g_env.rdpPath[0]) return FALSE;
-    ws_clear(&out);
+    if (!g_env.rdpPath[0] || f->readError) return FALSE;
+    ws_putc(&out, 0xFEFF);              /* UTF-16LE byte order mark */
     for (i = 0; i < f->n; i++) {
         const RdpLine *ln = &f->v[i];
         if (ln->name) {
@@ -189,10 +210,22 @@ BOOL Rdp_Save(const RdpFile *f)
         }
         ws_append(&out, ln->value);
         ws_append(&out, L"\r\n");
+        if (out.len > FILE_LIMIT / sizeof(wchar_t)) {
+            ws_free(&out);
+            return FALSE;
+        }
     }
-    ok = text_write_utf16(g_env.rdpPath, out.p, out.len);
-    ws_free(&out);
-    return ok;
+    size = (DWORD)(out.len * sizeof(wchar_t));
+    if (!Rdp_IsCurrent(f) || !(f->exists ? file_write_atomic(g_env.rdpPath, out.p, size)
+                                        : file_write_new(g_env.rdpPath, out.p, size))) {
+        ws_free(&out);
+        return FALSE;
+    }
+    free(f->original);
+    f->original = (BYTE *)out.p;
+    f->originalSize = size;
+    f->exists = TRUE;
+    return TRUE;
 }
 
 int Rdp_Find(const RdpFile *f, const wchar_t *name)
@@ -203,6 +236,16 @@ int Rdp_Find(const RdpFile *f, const wchar_t *name)
     return -1;
 }
 
+/* Editing a selected row must leave other occurrences of its name alone. */
+void Rdp_Edit(RdpFile *f, int index, const wchar_t *value)
+{
+    wchar_t *copy;
+    if (index < 0 || index >= f->n) return;
+    copy = xwcsdup(value);
+    free(f->v[index].value);
+    f->v[index].value = copy;
+}
+
 /* Adds a setting or changes an existing one. */
 void Rdp_Set(RdpFile *f, const wchar_t *name, wchar_t type, const wchar_t *value)
 {
@@ -210,12 +253,12 @@ void Rdp_Set(RdpFile *f, const wchar_t *name, wchar_t type, const wchar_t *value
     RdpLine *ln;
 
     if (at >= 0) {
-        ln = &f->v[at];
-        free(ln->value);
-    } else {
-        ln = add_line(f);
-        ln->name = xwcsdup(name);
+        Rdp_Edit(f, at, value);
+        f->v[at].type = type;
+        return;
     }
+    ln = add_line(f);
+    ln->name = xwcsdup(name);
     ln->type = type;
     ln->value = xwcsdup(value);
 }
